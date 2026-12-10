@@ -1,0 +1,16 @@
+# Publicリポジトリ（GitHub Pages）には docs/ のみ公開し、
+# スプレッドシートID・GAS設定・家族情報を含むファイルは一切含めない
+*.gsheet
+*.gdoc
+*.gslides
+.clasp.json
+.clasprc.json
+.agent/
+GEMINI.md
+src/
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini

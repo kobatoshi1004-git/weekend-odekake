@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" id="meta-theme-color" content="#faf6f0">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="週末お出掛け">
+  <title>週末お出掛けサポート</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-theme="warm">
+  <!-- 未接続・認証エラー時のセットアップ画面 -->
+  <section id="setup-screen" class="setup-screen hidden" aria-label="アプリ初期設定">
+    <div class="setup-card">
+      <img src="./icons/icon-192.png" alt="週末お出掛けアイコン" class="setup-icon" width="76" height="76">
+      <h1 class="setup-title">週末お出掛けサポート</h1>
+      <p id="setup-message" class="setup-desc">
+        LINEで届いた個人専用リンクをタップすると、自動で接続されます。
+      </p>
+      <div class="setup-box">
+        <label for="setup-url-input" class="setup-label">専用リンクを貼り付けて接続することもできます</label>
+        <input type="url" id="setup-url-input" class="form-input" placeholder="https://.../?u=papa&token=...&api=...">
+        <button type="button" id="btn-setup-connect" class="btn btn-primary" style="width:100%;">このURLで接続する</button>
+      </div>
+      <p class="setup-hint">※ 接続情報は端末内（ブラウザ）にのみ安全に保存されます。</p>
+    </div>
+  </section>
+
+  <!-- アプリ本体 -->
+  <div id="app-shell" class="app-shell hidden">
+    <div class="sticky-top">
+      <header class="app-header">
+        <div class="header-inner">
+          <div class="header-title-wrap">
+            <img src="./icons/icon-192.png" alt="" class="header-logo" width="26" height="26">
+            <h1 class="app-title">週末お出掛け</h1>
+            <span id="user-pill" class="user-pill user-pill-papa">トト</span>
+          </div>
+          <button type="button" id="btn-refresh" class="icon-btn" aria-label="最新情報を再読込">
+            <span id="refresh-icon" class="refresh-icon">↻</span> 更新
+          </button>
+        </div>
+        <div id="period-bar" class="period-bar">読み込み中...</div>
+      </header>
+
+      <!-- PWAインストール案内バー（Android Chrome等で未インストール時のみ表示） -->
+      <div id="install-banner" class="install-banner hidden">
+        <span class="install-banner-text">📲 ホーム画面に追加してアプリとして使えます</span>
+        <div class="install-banner-actions">
+          <button type="button" id="btn-pwa-install" class="btn btn-primary btn-xs">追加する</button>
+          <button type="button" id="btn-pwa-dismiss" class="install-close-btn" aria-label="閉じる">✕</button>
+        </div>
+      </div>
+
+      <nav class="tab-nav" id="tab-nav" role="tablist" aria-label="イベント分類タブ">
+        <button type="button" class="tab-btn active" data-tab="unjudged" role="tab" aria-selected="true">
+          未判定 <span class="tab-count" data-count="unjudged">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="this_weekend" role="tab" aria-selected="false">
+          今週末 <span class="tab-count" data-count="this_weekend">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="next_weekend" role="tab" aria-selected="false">
+          翌週末 <span class="tab-count" data-count="next_weekend">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="long_term" role="tab" aria-selected="false">
+          長期・先の日程 <span class="tab-count" data-count="long_term">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="permanent" role="tab" aria-selected="false">
+          常設 <span class="tab-count" data-count="permanent">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="considering" role="tab" aria-selected="false">
+          検討・登録済 <span class="tab-count" data-count="considering">0</span>
+        </button>
+        <button type="button" id="tab-btn-admin" class="tab-btn tab-btn-admin hidden" data-tab="admin" role="tab" aria-selected="false">
+          管理者
+        </button>
+      </nav>
+    </div>
+
+    <main class="app-main">
+      <!-- 絞り込み・並び替えツールバー -->
+      <section id="filter-bar" class="filter-bar hidden" aria-label="絞り込みと並び替え">
+        <div class="filter-top-row">
+          <div class="rank-pills" id="rank-pills" role="group" aria-label="ランク絞り込み">
+            <button type="button" class="pill-btn active" data-rank="">全</button>
+            <button type="button" class="pill-btn pill-S" data-rank="S">S</button>
+            <button type="button" class="pill-btn pill-A" data-rank="A">A</button>
+            <button type="button" class="pill-btn pill-B" data-rank="B">B</button>
+          </div>
+
+          <select id="sort-select" class="compact-select" aria-label="並び替え">
+            <option value="rank">ランク順（S→A→B）</option>
+            <option value="date">日付が早い順</option>
+            <option value="match">両者一致・高評価順</option>
+          </select>
+
+          <button type="button" id="btn-toggle-advanced" class="filter-toggle-btn" aria-expanded="false">
+            絞込 <span id="active-filter-badge" class="filter-dot hidden"></span>▾
+          </button>
+        </div>
+
+        <div id="filter-advanced" class="filter-advanced hidden">
+          <div class="filter-grid">
+            <input type="search" id="filter-query" class="form-input form-input-sm" placeholder="キーワード検索（イベント名・会場・地域）">
+            <select id="filter-genre" class="form-select form-input-sm" aria-label="ジャンル絞り込み">
+              <option value="">すべてのジャンル</option>
+            </select>
+            <select id="filter-partner" class="form-select form-input-sm" aria-label="相手の判定絞り込み">
+              <option value="">相手の判定：すべて</option>
+              <option value="positive">相手が「行く／興味ある」</option>
+              <option value="both_go">★ 両者一致（行く）のみ</option>
+            </select>
+            <select id="filter-scope" class="form-select form-input-sm" aria-label="期間種別絞り込み">
+              <option value="">期間種別：すべて</option>
+              <option value="short">単発・短期イベントのみ</option>
+              <option value="long">長期イベントのみ</option>
+              <option value="perm">常設スポットのみ</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="filter-sub-row">
+          <span id="filter-count-label" class="filter-count-label">0件表示</span>
+          <div class="filter-quick-actions">
+            <label class="quick-check" id="wrap-hide-no">
+              <input type="checkbox" id="chk-hide-no" checked> 興味なし隠す
+            </label>
+            <button type="button" id="btn-toggle-expand-all" class="text-btn">詳細全開</button>
+            <button type="button" id="btn-reset-filters" class="text-btn text-btn-danger hidden">クリア</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="loading-box" class="loading-box">
+        <div class="spinner"></div>
+        <p>イベント情報を読み込んでいます...</p>
+      </div>
+      <div id="error-box" class="error-box hidden"></div>
+      <section id="event-list" class="event-list hidden" aria-live="polite"></section>
+      <section id="admin-panel" class="admin-panel hidden"></section>
+    </main>
+
+    <!-- 案A（ウォーム・Bento）用 下部固定ボトムナビ -->
+    <nav id="bottom-nav" class="bottom-nav" aria-label="クイックタブバー">
+      <button type="button" class="bnav-btn active" data-tab="unjudged">
+        <span class="bnav-icon">✨</span>
+        <span class="bnav-label">未判定</span>
+        <span class="bnav-badge is-zero" data-bcount="unjudged">0</span>
+      </button>
+      <button type="button" class="bnav-btn" data-tab="this_weekend">
+        <span class="bnav-icon">🚗</span>
+        <span class="bnav-label">今週末</span>
+        <span class="bnav-badge is-zero" data-bcount="this_weekend">0</span>
+      </button>
+      <button type="button" class="bnav-btn" data-tab="next_weekend">
+        <span class="bnav-icon">🗓️</span>
+        <span class="bnav-label">翌週末</span>
+        <span class="bnav-badge is-zero" data-bcount="next_weekend">0</span>
+      </button>
+      <button type="button" class="bnav-btn" data-tab="considering">
+        <span class="bnav-icon">⭐</span>
+        <span class="bnav-label">検討済</span>
+        <span class="bnav-badge is-zero" data-bcount="considering">0</span>
+      </button>
+      <button type="button" id="bnav-admin" class="bnav-btn hidden" data-tab="admin">
+        <span class="bnav-icon">⚙️</span>
+        <span class="bnav-label">管理</span>
+      </button>
+      <button type="button" id="bnav-permanent" class="bnav-btn hidden" data-tab="permanent">
+        <span class="bnav-icon">🎡</span>
+        <span class="bnav-label">常設</span>
+        <span class="bnav-badge is-zero" data-bcount="permanent">0</span>
+      </button>
+    </nav>
+
+    <!-- 案C（ネイティブ風ボトムシート）用 詳細シート -->
+    <div id="detail-sheet-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="イベント詳細">
+      <div class="detail-sheet" id="detail-sheet">
+        <div class="sheet-handle-bar"><span class="sheet-handle"></span></div>
+        <div class="sheet-header">
+          <span class="sheet-header-title">イベント詳細</span>
+          <button type="button" id="btn-close-sheet" class="sheet-close-btn" aria-label="閉じる">✕</button>
+        </div>
+        <div id="detail-sheet-body" class="sheet-body"></div>
+      </div>
+    </div>
+
+    <button type="button" id="btn-scroll-top" class="scroll-top-btn hidden" aria-label="画面上部へ戻る">▲</button>
+  </div>
+
+  <!-- カスタム確認モーダル -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <h2 id="modal-title" class="modal-title">確認</h2>
+      <p id="modal-message" class="modal-message"></p>
+      <div class="modal-actions">
+        <button type="button" id="modal-cancel" class="btn btn-secondary">キャンセル</button>
+        <button type="button" id="modal-ok" class="btn btn-danger">実行する</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- トースト通知 -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
