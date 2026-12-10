@@ -1,4 +1,4 @@
-const CACHE_NAME = 'odekake-pwa-v1';
+const CACHE_NAME = 'odekake-pwa-v2';
 const STATIC_ASSETS = [
   './',
   './index.html',

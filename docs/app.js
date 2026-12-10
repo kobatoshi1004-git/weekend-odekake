@@ -432,6 +432,7 @@
     return fetch(AUTH.apiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      credentials: 'omit',
       redirect: 'follow',
       body: JSON.stringify({
         action: fnName,
@@ -441,15 +442,17 @@
       }),
     })
       .then((res) => {
-        if (!res.ok) throw new Error(`サーバー応答エラー (HTTP ${res.status})`);
-        return res.text();
+        const ct = res.headers.get('content-type') || 'unknown';
+        return res.text().then((text) => ({ ok: res.ok, status: res.status, ct, text }));
       })
-      .then((text) => {
+      .then(({ ok, status, ct, text }) => {
+        if (!ok) throw new Error(`サーバー応答エラー (HTTP ${status})`);
         let json;
         try {
           json = JSON.parse(text);
         } catch (e) {
-          throw new Error('サーバーからの応答を読み取れませんでした（GASデプロイ状態を確認してください）。');
+          const preview = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          throw new Error(`サーバー応答の解析に失敗しました [${ct}]: ${preview || '(空)'}`);
         }
         if (!json || json.ok !== true) {
           const err = new Error((json && json.error) || '通信エラーが発生しました。');
