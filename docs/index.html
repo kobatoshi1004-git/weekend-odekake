@@ -42,9 +42,12 @@
             <h1 class="app-title">週末お出掛け</h1>
             <span id="user-pill" class="user-pill user-pill-papa">トト</span>
           </div>
-          <button type="button" id="btn-refresh" class="icon-btn" aria-label="最新情報を再読込">
-            <span id="refresh-icon" class="refresh-icon">↻</span> 更新
-          </button>
+          <div class="header-actions">
+            <button type="button" id="sync-pill" class="sync-pill hidden" aria-live="polite"></button>
+            <button type="button" id="btn-refresh" class="icon-btn" aria-label="最新情報を再読込">
+              <span id="refresh-icon" class="refresh-icon">↻</span> 更新
+            </button>
+          </div>
         </div>
         <div id="period-bar" class="period-bar">読み込み中...</div>
       </header>
@@ -142,6 +145,7 @@
         <p>イベント情報を読み込んでいます...</p>
       </div>
       <div id="error-box" class="error-box hidden"></div>
+      <section id="swipe-view" class="swipe-view hidden" aria-label="未判定イベントの仕分け"></section>
       <section id="event-list" class="event-list hidden" aria-live="polite"></section>
       <section id="admin-panel" class="admin-panel hidden"></section>
     </main>

@@ -4,6 +4,7 @@
   const STORAGE_KEYS = Object.freeze({
     CREDS: 'odekake_pwa_creds_v1',
     CACHE: 'odekake_pwa_cache_v1',
+    PENDING: 'odekake_pwa_pending_v1',
     INSTALL_DISMISSED: 'odekake_pwa_install_dismissed_v1',
   });
 
@@ -36,6 +37,9 @@
     },
   ];
 
+  const BATCH_DEBOUNCE_MS = 1200;
+  const BATCH_IMMEDIATE_COUNT = 5;
+
   const AUTH = {
     userId: '',
     token: '',
@@ -57,6 +61,11 @@
     expandedIds: new Set(),
     expandAll: false,
     sheetEventId: '',
+    pinnedInTabIds: new Set(),
+    undoStack: [],
+    swipeInitialTotal: 0,
+    swipePriorityId: '',
+    swipeAnimating: false,
     deferredInstallPrompt: null,
     filters: {
       rank: '',
@@ -70,6 +79,16 @@
     toastTimer: null,
   };
 
+  // オプティミスティックUI用：裏側まとめ保存キュー
+  const SYNC = {
+    pending: new Map(), // eventId -> { eventId, judgement, comment, seq }
+    seq: 0,
+    inFlight: false,
+    timer: null,
+    savedHideTimer: null,
+    hasError: false,
+  };
+
   // ============================================================
   // 初期化・Service Worker・認証ブートストラップ
   // ============================================================
@@ -78,6 +97,7 @@
     bindSetupEvents();
     bindInstallPromptEvents();
     bindStaticEvents();
+    bindLifecycleFlushEvents();
 
     const ok = bootstrapAuthFromUrlOrStorage();
     if (!ok) {
@@ -85,6 +105,7 @@
       return;
     }
 
+    restorePendingSavesFromStorage();
     startAppShell();
   });
 
@@ -131,15 +152,15 @@
   function saveStoredCreds(userId, token, apiUrl) {
     try {
       localStorage.setItem(STORAGE_KEYS.CREDS, JSON.stringify({ userId, token, apiUrl }));
-    } catch (e) {
-      // プライベートブラウジング等で保存不可でもメモリ上で動作を継続
-    }
+    } catch (e) {}
   }
 
   function clearStoredCredsAndCache() {
+    SYNC.pending.clear();
     try {
       localStorage.removeItem(STORAGE_KEYS.CREDS);
       localStorage.removeItem(STORAGE_KEYS.CACHE);
+      localStorage.removeItem(STORAGE_KEYS.PENDING);
     } catch (e) {}
   }
 
@@ -177,15 +198,16 @@
         ? fromUrl.apiUrl
         : (existing ? existing.apiUrl : '');
 
-      // URLバー・ブラウザ履歴からトークンを即座に消去する
       try {
         window.history.replaceState({}, document.title, window.location.pathname);
       } catch (e) {}
 
       if (apiUrl) {
-        // ユーザーが切り替わった場合は古いキャッシュを破棄
         if (existing && existing.userId !== fromUrl.userId) {
-          try { localStorage.removeItem(STORAGE_KEYS.CACHE); } catch (e) {}
+          try {
+            localStorage.removeItem(STORAGE_KEYS.CACHE);
+            localStorage.removeItem(STORAGE_KEYS.PENDING);
+          } catch (e) {}
         }
         saveStoredCreds(fromUrl.userId, fromUrl.token, apiUrl);
         applyAuthIdentity(fromUrl.userId, fromUrl.token, apiUrl);
@@ -212,7 +234,6 @@
     document.getElementById('app-shell').classList.remove('hidden');
     applyTheme(STATE.uiTheme);
 
-    // 前回キャッシュがあれば即座に表示（体感0.1秒起動）しつつ裏で最新取得
     const cached = loadCachedAppData();
     if (cached) {
       hydrateAppData(cached, true);
@@ -279,13 +300,26 @@
     }
   }
 
+  function bindLifecycleFlushEvents() {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && SYNC.pending.size > 0) {
+        flushPendingJudgements(true);
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (SYNC.pending.size > 0) {
+        flushPendingJudgements(true);
+      }
+    });
+  }
+
   function applyTheme(theme) {
     const valid = ['warm', 'glass', 'sheet'].indexOf(theme) >= 0 ? theme : 'warm';
     STATE.uiTheme = valid;
     document.body.setAttribute('data-theme', valid);
     const metaTheme = document.getElementById('meta-theme-color');
     if (metaTheme) metaTheme.setAttribute('content', THEME_META_COLORS[valid] || '#faf6f0');
-    if (valid !== 'sheet') closeDetailSheet();
+    if (valid !== 'sheet' && STATE.activeTab !== 'unjudged') closeDetailSheet();
   }
 
   function loadCachedAppData() {
@@ -310,8 +344,32 @@
     } catch (e) {}
   }
 
+  function persistCurrentStateToCache() {
+    if (!AUTH.userId) return;
+    saveCachedAppData({
+      today: STATE.today,
+      childAge: STATE.childAge,
+      uiTheme: STATE.uiTheme,
+      userLabel: AUTH.userLabel,
+      partnerLabel: AUTH.partnerLabel,
+      isPapa: AUTH.isPapa,
+      periods: STATE.periods,
+      events: STATE.events,
+      admin: STATE.admin,
+    });
+  }
+
   function bindStaticEvents() {
     document.getElementById('btn-refresh').addEventListener('click', () => loadAppData());
+
+    const syncPill = document.getElementById('sync-pill');
+    if (syncPill) {
+      syncPill.addEventListener('click', () => {
+        if (SYNC.hasError || SYNC.pending.size > 0) {
+          flushPendingJudgements(false);
+        }
+      });
+    }
 
     document.getElementById('tab-nav').addEventListener('click', (e) => {
       const btn = e.target.closest('.tab-btn');
@@ -390,11 +448,12 @@
 
     const topBtn = document.getElementById('btn-scroll-top');
     window.addEventListener('scroll', () => {
-      topBtn.classList.toggle('hidden', window.scrollY < 320);
+      topBtn.classList.toggle('hidden', window.scrollY < 320 || STATE.activeTab === 'unjudged');
     }, { passive: true });
     topBtn.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
 
     document.getElementById('event-list').addEventListener('click', onEventListClick);
+    document.getElementById('swipe-view').addEventListener('click', onSwipeViewClick);
 
     const adminEl = document.getElementById('admin-panel');
     if (adminEl) {
@@ -420,6 +479,180 @@
     document.getElementById('filter-scope').value = '';
     document.getElementById('chk-hide-no').checked = true;
     renderEventList();
+  }
+
+  // ============================================================
+  // オプティミスティックUI：まとめ保存キュー（裏側バッチ送信）
+  // ============================================================
+  function restorePendingSavesFromStorage() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.PENDING);
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      if (!obj || obj.userId !== AUTH.userId || !Array.isArray(obj.items)) return;
+      obj.items.forEach((it) => {
+        if (it && it.eventId && it.judgement) {
+          SYNC.seq++;
+          SYNC.pending.set(it.eventId, {
+            eventId: it.eventId,
+            judgement: it.judgement,
+            comment: it.comment,
+            seq: SYNC.seq,
+          });
+        }
+      });
+      updateSyncPill();
+    } catch (e) {}
+  }
+
+  function persistPendingSavesToStorage() {
+    try {
+      if (!SYNC.pending.size) {
+        localStorage.removeItem(STORAGE_KEYS.PENDING);
+        return;
+      }
+      const items = Array.from(SYNC.pending.values()).map((it) => ({
+        eventId: it.eventId,
+        judgement: it.judgement,
+        comment: it.comment,
+      }));
+      localStorage.setItem(STORAGE_KEYS.PENDING, JSON.stringify({ userId: AUTH.userId, items }));
+    } catch (e) {}
+  }
+
+  function enqueueJudgementSave(eventId, judgement, comment) {
+    SYNC.seq++;
+    SYNC.hasError = false;
+    SYNC.pending.set(eventId, {
+      eventId,
+      judgement,
+      comment: comment !== undefined ? comment : undefined,
+      seq: SYNC.seq,
+    });
+    persistPendingSavesToStorage();
+    updateSyncPill();
+
+    if (SYNC.timer) clearTimeout(SYNC.timer);
+    if (SYNC.pending.size >= BATCH_IMMEDIATE_COUNT) {
+      flushPendingJudgements(false);
+    } else {
+      SYNC.timer = setTimeout(() => {
+        SYNC.timer = null;
+        flushPendingJudgements(false);
+      }, BATCH_DEBOUNCE_MS);
+    }
+  }
+
+  function flushPendingJudgements(useBeacon) {
+    if (SYNC.timer) {
+      clearTimeout(SYNC.timer);
+      SYNC.timer = null;
+    }
+    if (!SYNC.pending.size) return Promise.resolve();
+
+    // 画面離脱時は sendBeacon で確実送信を試みる（keepalive 代替）
+    if (useBeacon && navigator.sendBeacon && AUTH.apiUrl && AUTH.userId && AUTH.token) {
+      const items = Array.from(SYNC.pending.values()).map((it) => ({
+        eventId: it.eventId,
+        judgement: it.judgement,
+        comment: it.comment,
+      }));
+      const payload = JSON.stringify({
+        action: 'apiSaveJudgementsBatch',
+        userId: AUTH.userId,
+        token: AUTH.token,
+        args: [items],
+      });
+      const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
+      const sent = navigator.sendBeacon(AUTH.apiUrl, blob);
+      if (sent) {
+        SYNC.pending.clear();
+        persistPendingSavesToStorage();
+        updateSyncPill();
+      }
+      return Promise.resolve();
+    }
+
+    if (SYNC.inFlight) return Promise.resolve();
+
+    const batch = Array.from(SYNC.pending.values());
+    const sentSeqMap = {};
+    batch.forEach((it) => {
+      sentSeqMap[it.eventId] = it.seq;
+      SYNC.pending.delete(it.eventId);
+    });
+    persistPendingSavesToStorage();
+
+    SYNC.inFlight = true;
+    SYNC.hasError = false;
+    updateSyncPill('saving');
+
+    const payloadItems = batch.map((it) => ({
+      eventId: it.eventId,
+      judgement: it.judgement,
+      comment: it.comment,
+    }));
+
+    return callServer('apiSaveJudgementsBatch', [payloadItems])
+      .then(() => {
+        SYNC.inFlight = false;
+        if (SYNC.pending.size > 0) {
+          return flushPendingJudgements(false);
+        }
+        updateSyncPill('saved');
+        return true;
+      })
+      .catch((err) => {
+        SYNC.inFlight = false;
+        // 送信中に同じイベントが新しい操作で上書きされていなければキューへ戻す
+        batch.forEach((it) => {
+          const cur = SYNC.pending.get(it.eventId);
+          if (!cur || cur.seq === sentSeqMap[it.eventId]) {
+            SYNC.pending.set(it.eventId, it);
+          }
+        });
+        persistPendingSavesToStorage();
+        SYNC.hasError = true;
+        updateSyncPill('error');
+        showToast(`保存の同期に失敗しました（タップで再試行）：${err.message}`, 'error');
+        return false;
+      });
+  }
+
+  function updateSyncPill(mode) {
+    const el = document.getElementById('sync-pill');
+    if (!el) return;
+    if (SYNC.savedHideTimer) {
+      clearTimeout(SYNC.savedHideTimer);
+      SYNC.savedHideTimer = null;
+    }
+
+    if (mode === 'error' || SYNC.hasError) {
+      el.textContent = `⚠️ 再保存(${SYNC.pending.size})`;
+      el.className = 'sync-pill is-error';
+      return;
+    }
+    if (mode === 'saving' || SYNC.inFlight) {
+      el.textContent = '保存中…';
+      el.className = 'sync-pill is-saving';
+      return;
+    }
+    if (SYNC.pending.size > 0) {
+      el.textContent = `未保存 ${SYNC.pending.size}`;
+      el.className = 'sync-pill is-saving';
+      return;
+    }
+    if (mode === 'saved') {
+      el.textContent = '保存済 ✓';
+      el.className = 'sync-pill is-saved';
+      SYNC.savedHideTimer = setTimeout(() => {
+        if (!SYNC.inFlight && SYNC.pending.size === 0 && !SYNC.hasError) {
+          el.classList.add('hidden');
+        }
+      }, 2200);
+      return;
+    }
+    el.classList.add('hidden');
   }
 
   // ============================================================
@@ -476,6 +709,18 @@
     syncRoleUi();
     if (data.uiTheme) applyTheme(data.uiTheme);
 
+    // 未送信のローカル操作があればサーバー取得結果へ上書き適用して取りこぼし防止
+    if (SYNC.pending.size > 0) {
+      SYNC.pending.forEach((it) => {
+        applyLocalJudgementToState(it.eventId, it.judgement, it.comment);
+      });
+    }
+
+    const unjudgedNow = getUnjudgedEvents().length;
+    if (!STATE.swipeInitialTotal || unjudgedNow > STATE.swipeInitialTotal) {
+      STATE.swipeInitialTotal = unjudgedNow;
+    }
+
     document.getElementById('loading-box').classList.add('hidden');
     renderPeriodBar();
     populateGenreOptions();
@@ -494,20 +739,26 @@
     const loadingBox = document.getElementById('loading-box');
     const errorBox = document.getElementById('error-box');
     const eventList = document.getElementById('event-list');
+    const swipeView = document.getElementById('swipe-view');
     const filterBar = document.getElementById('filter-bar');
     const adminPanel = document.getElementById('admin-panel');
 
     btnRefresh.disabled = true;
     if (refreshIcon) refreshIcon.classList.add('spinning');
     errorBox.classList.add('hidden');
+    STATE.pinnedInTabIds.clear();
+
     if (!STATE.events.length) {
       loadingBox.classList.remove('hidden');
       eventList.classList.add('hidden');
+      swipeView.classList.add('hidden');
       filterBar.classList.add('hidden');
       if (adminPanel) adminPanel.classList.add('hidden');
     }
 
-    callServer('apiGetAppData', [])
+    const preFlush = SYNC.pending.size > 0 ? flushPendingJudgements(false) : Promise.resolve();
+    preFlush
+      .then(() => callServer('apiGetAppData', []))
       .then((data) => {
         saveCachedAppData(data);
         hydrateAppData(data, false);
@@ -553,7 +804,20 @@
   function switchTab(tabKey) {
     if (!tabKey) return;
     if (tabKey === 'admin' && !AUTH.isPapa) return;
+
+    // タブ離脱時に未保存キューがあれば裏で即保存開始（UIは待たない）
+    if (SYNC.pending.size > 0) {
+      flushPendingJudgements(false);
+    }
+
     STATE.activeTab = tabKey;
+    STATE.pinnedInTabIds.clear();
+
+    if (tabKey === 'unjudged') {
+      const remaining = getUnjudgedEvents().length;
+      if (remaining > 0) STATE.swipeInitialTotal = Math.max(STATE.swipeInitialTotal, remaining);
+      else STATE.swipeInitialTotal = 0;
+    }
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
       const active = btn.getAttribute('data-tab') === tabKey;
@@ -599,11 +863,13 @@
 
   function renderActiveView() {
     const eventList = document.getElementById('event-list');
+    const swipeView = document.getElementById('swipe-view');
     const filterBar = document.getElementById('filter-bar');
     const adminPanel = document.getElementById('admin-panel');
 
     if (STATE.activeTab === 'admin' && AUTH.isPapa) {
       eventList.classList.add('hidden');
+      swipeView.classList.add('hidden');
       filterBar.classList.add('hidden');
       if (adminPanel) {
         adminPanel.classList.remove('hidden');
@@ -613,8 +879,18 @@
     }
 
     if (adminPanel) adminPanel.classList.add('hidden');
+
+    if (STATE.activeTab === 'unjudged') {
+      filterBar.classList.add('hidden');
+      eventList.classList.add('hidden');
+      swipeView.classList.remove('hidden');
+      renderSwipeView();
+      return;
+    }
+
+    swipeView.classList.add('hidden');
     filterBar.classList.remove('hidden');
-    document.getElementById('wrap-hide-no').classList.toggle('hidden', STATE.activeTab === 'unjudged');
+    document.getElementById('wrap-hide-no').classList.remove('hidden');
     eventList.classList.remove('hidden');
     renderEventList();
   }
@@ -625,22 +901,18 @@
     return Math.round(ms / (24 * 60 * 60 * 1000)) + 1 >= 7;
   }
 
-  function mergeUpdatedEvent(rawEv) {
-    if (!rawEv || !rawEv.event_id) return;
-    const idx = STATE.events.findIndex((e) => e.event_id === rawEv.event_id);
-    if (idx < 0) return;
-
+  function recomputeEventDerivedFields(ev) {
     const myStatusKey = AUTH.isPapa ? 'status_papa' : 'status_mama';
     const partnerStatusKey = AUTH.isPapa ? 'status_mama' : 'status_papa';
-    const myStatus = rawEv[myStatusKey] || '未判定';
-    const partnerStatus = rawEv[partnerStatusKey] || '未判定';
-    const isPermanent = (rawEv.event_kind || 'イベント') === '常設';
-    const isCalRegistered = rawEv.cal_status_papa === '登録済み';
-    const hasAlert = String(rawEv.change_alert || '').toUpperCase() === 'TRUE';
+    const myStatus = ev[myStatusKey] || '未判定';
+    const partnerStatus = ev[partnerStatusKey] || '未判定';
+    const isPermanent = (ev.event_kind || 'イベント') === '常設';
+    const isCalRegistered = ev.cal_status_papa === '登録済み';
+    const hasAlert = String(ev.change_alert || '').toUpperCase() === 'TRUE';
 
     const p = STATE.periods || {};
-    const startDate = rawEv.date_start || '';
-    const endDate = rawEv.date_end || startDate;
+    const startDate = ev.date_start || '';
+    const endDate = ev.date_end || startDate;
     const isLongTerm = !isPermanent && isLongTermClient(startDate, endDate);
 
     const inThis = !isPermanent && !isLongTerm && rangesOverlap(startDate, endDate, p.thisWeekendStart, p.thisWeekendEnd);
@@ -655,26 +927,37 @@
     if (isPermanent) tabs.push('permanent');
     if (myStatus === '行く' || myStatus === '興味ある' || isCalRegistered) tabs.push('considering');
 
-    STATE.events[idx] = Object.assign({}, STATE.events[idx], rawEv, {
+    return Object.assign({}, ev, {
       is_long_term: isLongTerm,
       change_alert_bool: hasAlert,
       both_go: myStatus === '行く' && partnerStatus === '行く',
       tabs,
     });
+  }
 
-    // キャッシュも最新化
-    saveCachedAppData({
-      today: STATE.today,
-      childAge: STATE.childAge,
-      uiTheme: STATE.uiTheme,
-      userLabel: AUTH.userLabel,
-      partnerLabel: AUTH.partnerLabel,
-      isPapa: AUTH.isPapa,
-      periods: STATE.periods,
-      events: STATE.events,
-      admin: STATE.admin,
-    });
+  function applyLocalJudgementToState(eventId, judgement, comment) {
+    const idx = STATE.events.findIndex((e) => e.event_id === eventId);
+    if (idx < 0) return null;
+    const cur = STATE.events[idx];
+    const patch = AUTH.isPapa
+      ? { status_papa: judgement }
+      : { status_mama: judgement };
+    if (comment !== undefined) {
+      if (AUTH.isPapa) patch.comment_papa = comment;
+      else patch.comment_mama = comment;
+    }
+    const updated = recomputeEventDerivedFields(Object.assign({}, cur, patch));
+    STATE.events[idx] = updated;
+    return updated;
+  }
 
+  function mergeUpdatedEvent(rawEv) {
+    if (!rawEv || !rawEv.event_id) return;
+    const idx = STATE.events.findIndex((e) => e.event_id === rawEv.event_id);
+    if (idx < 0) return;
+
+    STATE.events[idx] = recomputeEventDerivedFields(Object.assign({}, STATE.events[idx], rawEv));
+    persistCurrentStateToCache();
     updateTabCounts();
     renderActiveView();
     if (STATE.sheetEventId === rawEv.event_id) {
@@ -688,20 +971,327 @@
   }
 
   // ============================================================
-  // 絞り込み・並び替え ＆ イベントカード描画
+  // 未判定タブ：2択カードめくり（スワイプ＋2ボタン＋1つ戻す）
+  // ============================================================
+  function getUnjudgedEvents() {
+    const list = STATE.events.filter((ev) => (ev.tabs || []).indexOf('unjudged') >= 0);
+    if (STATE.swipePriorityId) {
+      const idx = list.findIndex((ev) => ev.event_id === STATE.swipePriorityId);
+      if (idx > 0) {
+        const [picked] = list.splice(idx, 1);
+        list.unshift(picked);
+      }
+    }
+    return list;
+  }
+
+  function renderSwipeView(popAnimate) {
+    const container = document.getElementById('swipe-view');
+    const queue = getUnjudgedEvents();
+    const remaining = queue.length;
+    const canUndo = STATE.undoStack.length > 0;
+
+    if (!remaining) {
+      container.innerHTML = `
+        <div class="swipe-done-card">
+          <div class="swipe-done-emoji">🎉</div>
+          <h2 class="swipe-done-title">未判定のイベントをすべて仕分けしました！</h2>
+          <p class="swipe-done-desc">今週末・翌週末タブで「どこ行く？」を相談しましょう。</p>
+          <div class="swipe-done-actions">
+            <button type="button" class="btn btn-primary" data-swipe-action="goto" data-tab="this_weekend">🚗 今週末を見る</button>
+            <button type="button" class="btn btn-secondary" data-swipe-action="goto" data-tab="next_weekend">🗓️ 翌週末を見る</button>
+            ${canUndo ? '<button type="button" class="btn btn-secondary" data-swipe-action="undo">↩ 1つ戻す</button>' : ''}
+          </div>
+        </div>`;
+      return;
+    }
+
+    const total = Math.max(STATE.swipeInitialTotal, remaining);
+    const done = Math.max(0, total - remaining);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+
+    const current = queue[0];
+    const next = queue.length > 1 ? queue[1] : null;
+
+    container.innerHTML = `
+      <div class="swipe-progress-bar-wrap">
+        <div class="swipe-progress-head">
+          <span class="swipe-remaining-text">残り ${remaining}件</span>
+          <span class="swipe-hint-inline">← 興味なし ／ 興味あり →</span>
+        </div>
+        <div class="swipe-progress-track">
+          <div class="swipe-progress-fill" style="width:${pct}%"></div>
+        </div>
+      </div>
+
+      <div class="swipe-deck" id="swipe-deck">
+        ${next ? renderSwipeBehindCardHtml(next) : ''}
+        ${renderSwipeActiveCardHtml(current, !!popAnimate)}
+      </div>
+
+      <div class="swipe-action-bar">
+        <button type="button" class="swipe-btn swipe-btn-no" data-swipe-action="decide" data-dir="left" data-id="${escapeHtml(current.event_id)}">
+          ✕ 興味なし
+        </button>
+        <button type="button" class="swipe-btn-undo" data-swipe-action="undo" aria-label="1つ戻す" title="1つ戻す"${canUndo ? '' : ' disabled'}>
+          ↩
+        </button>
+        <button type="button" class="swipe-btn swipe-btn-yes" data-swipe-action="decide" data-dir="right" data-id="${escapeHtml(current.event_id)}">
+          ☆ 興味あり
+        </button>
+      </div>`;
+
+    const activeCard = document.getElementById('swipe-active-card');
+    if (activeCard) attachSwipeGestures(activeCard, current.event_id);
+  }
+
+  function renderSwipeBehindCardHtml(ev) {
+    const dateDisplay = formatEventDateTime(ev);
+    return `
+      <div class="swipe-card-behind" aria-hidden="true">
+        <div class="badge-row">
+          ${ev.rank ? `<span class="badge badge-rank-${escapeHtml(ev.rank)}">ランク${escapeHtml(ev.rank)}</span>` : ''}
+          ${ev.genre ? `<span class="badge badge-genre">${escapeHtml(ev.genre)}</span>` : ''}
+        </div>
+        <div class="swipe-card-title">${escapeHtml(ev.event_name)}</div>
+        <div class="swipe-card-meta">
+          <div class="swipe-card-meta-row">📅 ${escapeHtml(dateDisplay)}</div>
+        </div>
+      </div>`;
+  }
+
+  function renderSwipeActiveCardHtml(ev, popAnimate) {
+    const id = ev.event_id;
+    const isPerm = ev.event_kind === '常設';
+    const calStatus = ev.cal_status_papa || '未登録';
+    const isCalRegistered = calStatus === '登録済み';
+    const isCalProcessing = calStatus === '登録処理中' || calStatus === '取消処理中';
+    const partnerStatus = AUTH.isPapa ? (ev.status_mama || '未判定') : (ev.status_papa || '未判定');
+    const partnerComment = AUTH.isPapa ? (ev.comment_mama || '') : (ev.comment_papa || '');
+    const myComment = AUTH.isPapa ? (ev.comment_papa || '') : (ev.comment_mama || '');
+
+    const dateDisplay = formatEventDateTime(ev);
+    const shortVenue = [ev.venue_name, ev.area_travel_note].filter((v) => v).join('（') + (ev.venue_name && ev.area_travel_note ? '）' : '');
+    const feeShort = ev.fee || '料金要確認';
+    const safeUrl = sanitizeDisplayUrl(ev.source_url);
+    const rankTopCls = ev.rank ? `rank-top-${escapeHtml(ev.rank)}` : '';
+
+    const partnerHtml = (partnerStatus !== '未判定' || partnerComment)
+      ? `<div class="partner-inline">
+           <span>${escapeHtml(AUTH.partnerLabel)}:</span>
+           ${renderJudgeChip(partnerStatus)}
+           ${partnerComment ? `<span class="partner-inline-memo">「${escapeHtml(partnerComment)}」</span>` : ''}
+         </div>`
+      : '';
+
+    return `
+      <article id="swipe-active-card" class="swipe-card-active ${rankTopCls}${popAnimate ? ' pop-in' : ''}" data-event-id="${escapeHtml(id)}">
+        <div class="swipe-stamp swipe-stamp-right" id="stamp-right">興味あり ☆</div>
+        <div class="swipe-stamp swipe-stamp-left" id="stamp-left">興味なし ✕</div>
+
+        <div class="badge-row">${renderBadgesHtml(ev, isPerm, isCalRegistered, isCalProcessing, calStatus)}</div>
+        <h2 class="swipe-card-title">${escapeHtml(ev.event_name)}</h2>
+
+        <div class="swipe-card-meta">
+          <div class="swipe-card-meta-row"><span>📅</span><span>${escapeHtml(dateDisplay)}</span></div>
+          <div class="swipe-card-meta-row"><span>📍</span><span>${escapeHtml(shortVenue || ev.address || '会場未定')}</span></div>
+          <div class="swipe-card-meta-row"><span>💰</span><span>${escapeHtml(feeShort)}${ev.reservation ? ` ／ 予約：${escapeHtml(ev.reservation)}` : ''}</span></div>
+        </div>
+
+        ${ev.kid_appeal ? `<div class="summary-appeal">${escapeHtml(ev.kid_appeal)}</div>` : ''}
+        ${partnerHtml}
+
+        <div class="swipe-card-footer">
+          <button type="button" class="detail-toggle-btn ${myComment ? 'has-memo' : ''}" data-swipe-action="open-sheet" data-id="${escapeHtml(id)}">
+            ${myComment ? '詳細・メモあり ›' : '詳細・メモを見る ›'}
+          </button>
+          ${safeUrl ? `<a class="source-link" style="font-size:12.5px;" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">公式（別タブ）↗</a>` : ''}
+        </div>
+      </article>`;
+  }
+
+  function attachSwipeGestures(cardEl, eventId) {
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let dx = 0;
+    let mode = ''; // '' | 'drag' | 'scroll'
+    let pointerId = null;
+
+    const stampRight = cardEl.querySelector('#stamp-right');
+    const stampLeft = cardEl.querySelector('#stamp-left');
+
+    const resetCard = () => {
+      cardEl.classList.remove('is-dragging');
+      cardEl.style.transform = '';
+      if (stampRight) stampRight.style.opacity = '0';
+      if (stampLeft) stampLeft.style.opacity = '0';
+    };
+
+    cardEl.addEventListener('pointerdown', (e) => {
+      if (STATE.swipeAnimating) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      startX = e.clientX;
+      startY = e.clientY;
+      startTime = Date.now();
+      dx = 0;
+      mode = '';
+      pointerId = e.pointerId;
+    });
+
+    cardEl.addEventListener('pointermove', (e) => {
+      if (pointerId === null || e.pointerId !== pointerId || mode === 'scroll') return;
+      const curDx = e.clientX - startX;
+      const curDy = e.clientY - startY;
+
+      if (!mode) {
+        if (Math.abs(curDy) > Math.abs(curDx) && Math.abs(curDy) > 10) {
+          mode = 'scroll';
+          return;
+        }
+        if (Math.abs(curDx) > 10) {
+          mode = 'drag';
+          cardEl.classList.add('is-dragging');
+          try { cardEl.setPointerCapture(pointerId); } catch (err) {}
+        } else {
+          return;
+        }
+      }
+
+      dx = curDx;
+      const rot = Math.max(-20, Math.min(20, dx * 0.05));
+      cardEl.style.transform = `translateX(${dx}px) rotate(${rot}deg)`;
+
+      const ratio = Math.min(1, Math.abs(dx) / 85);
+      if (dx > 0) {
+        if (stampRight) stampRight.style.opacity = String(ratio);
+        if (stampLeft) stampLeft.style.opacity = '0';
+      } else {
+        if (stampLeft) stampLeft.style.opacity = String(ratio);
+        if (stampRight) stampRight.style.opacity = '0';
+      }
+    });
+
+    const onEnd = (e) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+      const wasDragging = mode === 'drag';
+      const elapsed = Date.now() - startTime;
+      pointerId = null;
+      mode = '';
+
+      if (!wasDragging) return;
+      const trigger = Math.abs(dx) >= 75 || (Math.abs(dx) >= 38 && elapsed < 220);
+      if (trigger) {
+        triggerSwipeDecision(eventId, dx > 0 ? 'right' : 'left');
+      } else {
+        resetCard();
+      }
+    };
+
+    cardEl.addEventListener('pointerup', onEnd);
+    cardEl.addEventListener('pointercancel', (e) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+      pointerId = null;
+      mode = '';
+      resetCard();
+    });
+  }
+
+  function onSwipeViewClick(e) {
+    const btn = e.target.closest('[data-swipe-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.getAttribute('data-swipe-action');
+
+    if (action === 'decide') {
+      const eventId = btn.getAttribute('data-id');
+      const dir = btn.getAttribute('data-dir');
+      if (eventId && dir) triggerSwipeDecision(eventId, dir);
+    } else if (action === 'undo') {
+      handleSwipeUndo();
+    } else if (action === 'open-sheet') {
+      const eventId = btn.getAttribute('data-id');
+      if (eventId) openDetailSheet(eventId);
+    } else if (action === 'goto') {
+      const tab = btn.getAttribute('data-tab');
+      if (tab) switchTab(tab);
+    }
+  }
+
+  function triggerSwipeDecision(eventId, dir) {
+    if (STATE.swipeAnimating) return;
+    const ev = STATE.events.find((x) => x.event_id === eventId);
+    if (!ev) return;
+
+    const judgement = dir === 'right' ? '興味ある' : '興味なし';
+    const prevStatus = AUTH.isPapa ? (ev.status_papa || '未判定') : (ev.status_mama || '未判定');
+    const prevComment = AUTH.isPapa ? (ev.comment_papa || '') : (ev.comment_mama || '');
+
+    STATE.undoStack.push({ eventId, prevStatus, prevComment });
+    if (STATE.undoStack.length > 50) STATE.undoStack.shift();
+    if (STATE.swipePriorityId === eventId) STATE.swipePriorityId = '';
+
+    // 1. まずローカルと保存キューへ 0ms で反映
+    applyLocalJudgementToState(eventId, judgement, undefined);
+    persistCurrentStateToCache();
+    enqueueJudgementSave(eventId, judgement, undefined);
+    updateTabCounts();
+
+    // 2. カードを左右へシュッと飛ばして次のカードを描画
+    const cardEl = document.getElementById('swipe-active-card');
+    if (cardEl && cardEl.getAttribute('data-event-id') === eventId) {
+      STATE.swipeAnimating = true;
+      const sr = cardEl.querySelector('#stamp-right');
+      const sl = cardEl.querySelector('#stamp-left');
+      if (dir === 'right' && sr) sr.style.opacity = '1';
+      if (dir === 'left' && sl) sl.style.opacity = '1';
+      cardEl.classList.remove('is-dragging');
+      cardEl.classList.add(dir === 'right' ? 'fly-right' : 'fly-left');
+
+      setTimeout(() => {
+        STATE.swipeAnimating = false;
+        if (STATE.activeTab === 'unjudged') renderSwipeView(true);
+      }, 175);
+    } else {
+      renderSwipeView(true);
+    }
+  }
+
+  function handleSwipeUndo() {
+    if (STATE.swipeAnimating || !STATE.undoStack.length) return;
+    const last = STATE.undoStack.pop();
+    if (!last) return;
+
+    STATE.swipePriorityId = last.eventId;
+    applyLocalJudgementToState(last.eventId, last.prevStatus || '未判定', last.prevComment);
+    persistCurrentStateToCache();
+    enqueueJudgementSave(last.eventId, last.prevStatus || '未判定', last.prevComment);
+    updateTabCounts();
+    renderSwipeView(true);
+    showToast('1つ前のカードを戻しました', '');
+  }
+
+  // ============================================================
+  // 絞り込み・並び替え ＆ 通常タブ（今週末・翌週末等）カード描画
   // ============================================================
   function getFilteredAndSortedEvents() {
-    const tabEvents = STATE.events.filter((ev) => (ev.tabs || []).indexOf(STATE.activeTab) >= 0);
+    const tabEvents = STATE.events.filter((ev) => {
+      if ((ev.tabs || []).indexOf(STATE.activeTab) >= 0) return true;
+      // このタブで今判定したカードは画面飛び防止のためその場に残す
+      if (STATE.pinnedInTabIds.has(ev.event_id)) return true;
+      return false;
+    });
     const f = STATE.filters;
     const q = f.query.trim().toLowerCase();
     const myStatusKey = AUTH.isPapa ? 'status_papa' : 'status_mama';
     const partnerStatusKey = AUTH.isPapa ? 'status_mama' : 'status_papa';
 
     const filtered = tabEvents.filter((ev) => {
+      const isPinned = STATE.pinnedInTabIds.has(ev.event_id);
       if (f.rank && String(ev.rank || '').toUpperCase() !== f.rank) return false;
       if (f.genre && (ev.genre || '') !== f.genre) return false;
 
-      if (STATE.activeTab !== 'unjudged' && f.hideNotInterested) {
+      if (!isPinned && STATE.activeTab !== 'unjudged' && f.hideNotInterested) {
         if ((ev[myStatusKey] || '未判定') === '興味なし' && ev.cal_status_papa !== '登録済み') return false;
       }
 
@@ -802,6 +1392,43 @@
     container.innerHTML = items.map(renderEventCardHtml).join('');
   }
 
+  /**
+   * 画面スクロール位置を1pxも動かさず、該当イベントカード1枚だけをインプレース更新する。
+   */
+  function patchEventCardInPlace(ev) {
+    if (!ev) return;
+    const card = document.querySelector(`#event-list .event-card[data-event-id="${cssEscape(ev.event_id)}"]`);
+    if (!card) return;
+
+    const myStatus = AUTH.isPapa ? (ev.status_papa || '未判定') : (ev.status_mama || '未判定');
+    const isPerm = ev.event_kind === '常設';
+    const calStatus = ev.cal_status_papa || '未登録';
+    const isCalRegistered = calStatus === '登録済み';
+    const isCalProcessing = calStatus === '登録処理中' || calStatus === '取消処理中';
+
+    card.classList.toggle('card-both-go', !!ev.both_go);
+    card.classList.toggle('card-judged-no', myStatus === '興味なし' && !isCalRegistered);
+
+    const badgeRow = card.querySelector('.badge-row');
+    if (badgeRow) {
+      badgeRow.innerHTML = renderBadgesHtml(ev, isPerm, isCalRegistered, isCalProcessing, calStatus);
+    }
+
+    card.querySelectorAll('.judge-btn').forEach((btn) => {
+      const val = btn.getAttribute('data-value');
+      btn.classList.toggle('selected-go', val === '行く' && myStatus === '行く');
+      btn.classList.toggle('selected-interested', val === '興味ある' && myStatus === '興味ある');
+      btn.classList.toggle('selected-no', val === '興味なし' && myStatus === '興味なし');
+    });
+
+    // トトが「行く」にした場合、カレンダーセクションがまだ無ければ追加（通常は下に付くだけで上部位置は不変）
+    if (AUTH.isPapa && STATE.uiTheme !== 'sheet' && myStatus === '行く' && !card.querySelector('.cal-section')) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderPapaCalendarSection(ev, STATE.busyEventIds.has(ev.event_id), isCalRegistered, isCalProcessing);
+      if (tmp.firstElementChild) card.appendChild(tmp.firstElementChild);
+    }
+  }
+
   function emptyMessageForTab(tab) {
     const map = {
       unjudged: '未判定のイベントはありません 🎉',
@@ -837,6 +1464,7 @@
     if (ev.rank) cardClasses.push(`rank-border-${escapeHtml(ev.rank)}`);
     if (ev.both_go) cardClasses.push('card-both-go');
     if (ev.event_status === '中止') cardClasses.push('card-cancelled');
+    if (myStatus === '興味なし' && !isCalRegistered) cardClasses.push('card-judged-no');
 
     const alertHtml = renderAlertBannerHtml(ev, disabledAttr);
     const badgesHtml = renderBadgesHtml(ev, isPerm, isCalRegistered, isCalProcessing, calStatus);
@@ -966,7 +1594,7 @@
   }
 
   // ============================================================
-  // 案C：ボトムシート表示・操作
+  // 詳細ボトムシート表示・操作（未判定カード詳細 ＆ 案C共通）
   // ============================================================
   function openDetailSheet(eventId) {
     STATE.sheetEventId = eventId;
@@ -1116,7 +1744,7 @@
   }
 
   // ============================================================
-  // イベントカード・シート操作ハンドラ
+  // イベントカード・シート操作ハンドラ（オプティミスティック0ms反応）
   // ============================================================
   function onEventListClick(e) {
     const btn = e.target.closest('[data-action]');
@@ -1143,28 +1771,82 @@
       return;
     }
 
-    if (STATE.busyEventIds.has(eventId)) return;
-
     const scopeRoot = btn.closest('#detail-sheet-body') || btn.closest('.event-card') || document;
+    const isInSheet = !!btn.closest('#detail-sheet-body');
+
     if (action === 'judge') {
       const value = btn.getAttribute('data-value');
       const memoEl = scopeRoot.querySelector(`.memo-input[data-memo-for="${cssEscape(eventId)}"]`);
       const ev = STATE.events.find((x) => x.event_id === eventId);
       const fallbackComment = ev ? (AUTH.isPapa ? ev.comment_papa : ev.comment_mama) : '';
       const comment = memoEl ? memoEl.value : (fallbackComment || '');
-      handleSaveJudgement(eventId, value, comment);
-    } else if (action === 'save-memo') {
+      handleOptimisticJudgement(eventId, value, comment, false, isInSheet);
+      return;
+    }
+    if (action === 'save-memo') {
       const ev = STATE.events.find((x) => x.event_id === eventId);
       const curJudge = ev ? (AUTH.isPapa ? ev.status_papa : ev.status_mama) : '未判定';
       const memoEl = scopeRoot.querySelector(`.memo-input[data-memo-for="${cssEscape(eventId)}"]`);
       const comment = memoEl ? memoEl.value : '';
-      handleSaveJudgement(eventId, curJudge || '未判定', comment);
-    } else if (action === 'cal-register' && AUTH.isPapa) {
+      handleOptimisticJudgement(eventId, curJudge || '未判定', comment, true, isInSheet);
+      return;
+    }
+
+    if (STATE.busyEventIds.has(eventId)) return;
+
+    if (action === 'cal-register' && AUTH.isPapa) {
       handleCalendarRegister(eventId, scopeRoot);
     } else if (action === 'cal-cancel' && AUTH.isPapa) {
       handleCalendarCancel(eventId);
     } else if (action === 'ack-alert' && AUTH.isPapa) {
       handleAckAlert(eventId);
+    }
+  }
+
+  function handleOptimisticJudgement(eventId, judgement, comment, isMemoOnly, fromSheet) {
+    const prevEv = STATE.events.find((x) => x.event_id === eventId);
+    if (!prevEv) return;
+
+    const prevStatus = AUTH.isPapa ? (prevEv.status_papa || '未判定') : (prevEv.status_mama || '未判定');
+    const prevComment = AUTH.isPapa ? (prevEv.comment_papa || '') : (prevEv.comment_mama || '');
+
+    // 未判定タブからボトムシート経由で判定した場合もUndo履歴に積む
+    if (STATE.activeTab === 'unjudged' && !isMemoOnly && judgement !== '未判定') {
+      STATE.undoStack.push({ eventId, prevStatus, prevComment });
+      if (STATE.undoStack.length > 50) STATE.undoStack.shift();
+      if (STATE.swipePriorityId === eventId) STATE.swipePriorityId = '';
+    }
+
+    // 通常タブでは画面飛び防止のためその場にピン留め
+    if (STATE.activeTab !== 'unjudged') {
+      STATE.pinnedInTabIds.add(eventId);
+    }
+
+    const updated = applyLocalJudgementToState(eventId, judgement, comment);
+    persistCurrentStateToCache();
+    enqueueJudgementSave(eventId, judgement, comment);
+    updateTabCounts();
+
+    if (STATE.activeTab === 'unjudged') {
+      if (fromSheet && !isMemoOnly && judgement !== '未判定') {
+        closeDetailSheet();
+        renderSwipeView(true);
+      } else if (fromSheet) {
+        renderDetailSheet(eventId);
+        renderSwipeView(false);
+      } else {
+        renderSwipeView(true);
+      }
+    } else {
+      // 通常タブはリスト全体を再描画せず、押されたカード1枚だけをインプレース更新（スクロール飛び0）
+      patchEventCardInPlace(updated);
+      if (fromSheet && STATE.sheetEventId === eventId) {
+        renderDetailSheet(eventId);
+      }
+    }
+
+    if (isMemoOnly) {
+      showToast('メモを保存しました', 'success');
     }
   }
 
@@ -1174,23 +1856,11 @@
     document.querySelectorAll(`[data-event-id="${cssEscape(eventId)}"]`).forEach((wrap) => {
       wrap.querySelectorAll('button, input').forEach((el) => {
         const act = el.getAttribute('data-action');
-        if (act !== 'toggle-detail' && act !== 'open-sheet' && act !== 'copy-url') el.disabled = busy;
+        if (act !== 'toggle-detail' && act !== 'open-sheet' && act !== 'copy-url' && act !== 'judge' && act !== 'save-memo') {
+          el.disabled = busy;
+        }
       });
     });
-  }
-
-  function handleSaveJudgement(eventId, judgement, comment) {
-    setEventBusy(eventId, true);
-    callServer('apiSaveJudgement', [eventId, judgement, comment])
-      .then((res) => {
-        STATE.busyEventIds.delete(eventId);
-        if (res && res.event) mergeUpdatedEvent(res.event);
-        showToast(`「${judgement}」で保存しました`, 'success');
-      })
-      .catch((err) => {
-        setEventBusy(eventId, false);
-        showToast(`保存に失敗しました：${err.message}`, 'error');
-      });
   }
 
   function handleCalendarRegister(eventId, scopeRoot) {
@@ -1207,8 +1877,11 @@
       }
     }
 
+    // カレンダー登録前に未保存のメモ・判定があれば先に保存して説明欄へ反映
     setEventBusy(eventId, true);
-    callServer('apiRegisterCalendar', [eventId, visitDate])
+    const preFlush = SYNC.pending.size > 0 ? flushPendingJudgements(false) : Promise.resolve();
+    preFlush
+      .then(() => callServer('apiRegisterCalendar', [eventId, visitDate]))
       .then((res) => {
         STATE.busyEventIds.delete(eventId);
         if (res && res.event) mergeUpdatedEvent(res.event);
