@@ -396,6 +396,7 @@
     document.getElementById('rank-pills').addEventListener('click', (e) => {
       const btn = e.target.closest('.pill-btn');
       if (!btn) return;
+      STATE.pinnedInTabIds.clear();
       STATE.filters.rank = btn.getAttribute('data-rank') || '';
       document.querySelectorAll('#rank-pills .pill-btn').forEach((b) => {
         b.classList.toggle('active', (b.getAttribute('data-rank') || '') === STATE.filters.rank);
@@ -404,6 +405,7 @@
     });
 
     document.getElementById('sort-select').addEventListener('change', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.sort = e.target.value || 'rank';
       renderEventList();
     });
@@ -417,27 +419,33 @@
     });
 
     document.getElementById('filter-query').addEventListener('input', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.query = e.target.value || '';
       renderEventList();
     });
     document.getElementById('filter-genre').addEventListener('change', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.genre = e.target.value || '';
       renderEventList();
     });
     document.getElementById('filter-partner').addEventListener('change', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.partner = e.target.value || '';
       renderEventList();
     });
     document.getElementById('filter-scope').addEventListener('change', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.scope = e.target.value || '';
       renderEventList();
     });
     document.getElementById('chk-hide-no').addEventListener('change', (e) => {
+      STATE.pinnedInTabIds.clear();
       STATE.filters.hideNotInterested = !!e.target.checked;
       renderEventList();
     });
 
     document.getElementById('btn-toggle-expand-all').addEventListener('click', () => {
+      STATE.pinnedInTabIds.clear();
       STATE.expandAll = !STATE.expandAll;
       if (!STATE.expandAll) STATE.expandedIds.clear();
       document.getElementById('btn-toggle-expand-all').textContent = STATE.expandAll ? 'コンパクト表示' : '詳細全開';
@@ -463,6 +471,7 @@
   }
 
   function resetFilters() {
+    STATE.pinnedInTabIds.clear();
     STATE.filters.rank = '';
     STATE.filters.query = '';
     STATE.filters.genre = '';
@@ -843,11 +852,27 @@
     el.textContent = `今週末: ${shortDate(p.thisWeekendStart)}〜${shortDate(p.thisWeekendEnd)} ／ 翌週末: ${shortDate(p.nextWeekendStart)}〜${shortDate(p.nextWeekendEnd)}`;
   }
 
+  /**
+   * 各タブのバッジ件数を更新する。
+   *  - unjudged: 未判定の総数
+   *  - this_weekend / next_weekend / long_term / permanent: 「興味ある」＋「行く」の総数（興味なし・未判定はカウントしない）
+   *  - considering: 「興味ある」＋「行く」＋トト登録済の総数
+   */
   function updateTabCounts() {
     const counts = { unjudged: 0, this_weekend: 0, next_weekend: 0, long_term: 0, permanent: 0, considering: 0 };
+    const myStatusKey = AUTH.isPapa ? 'status_papa' : 'status_mama';
+    const positiveTabs = { this_weekend: true, next_weekend: true, long_term: true, permanent: true };
+
     STATE.events.forEach((ev) => {
+      const ms = ev[myStatusKey] || '未判定';
+      const isPositive = ms === '行く' || ms === '興味ある';
       (ev.tabs || []).forEach((t) => {
-        if (counts[t] !== undefined) counts[t]++;
+        if (counts[t] === undefined) return;
+        if (positiveTabs[t]) {
+          if (isPositive) counts[t]++;
+        } else {
+          counts[t]++;
+        }
       });
     });
     TAB_KEYS.forEach((k) => {
@@ -1392,6 +1417,17 @@
     container.innerHTML = items.map(renderEventCardHtml).join('');
   }
 
+  /** カード下部にトト用カレンダー操作欄をインライン表示すべきか判定（render / patch で共通化） */
+  function shouldShowCalInline(ev) {
+    if (!AUTH.isPapa || STATE.uiTheme === 'sheet') return false;
+    const myStatus = ev.status_papa || '未判定';
+    const calStatus = ev.cal_status_papa || '未登録';
+    const isCalRegistered = calStatus === '登録済み';
+    const isCalProcessing = calStatus === '登録処理中' || calStatus === '取消処理中';
+    const isExpanded = STATE.expandAll || STATE.expandedIds.has(ev.event_id) || !!ev.change_alert_bool;
+    return isExpanded || STATE.activeTab === 'considering' || isCalRegistered || isCalProcessing || myStatus === '行く';
+  }
+
   /**
    * 画面スクロール位置を1pxも動かさず、該当イベントカード1枚だけをインプレース更新する。
    */
@@ -1401,7 +1437,10 @@
     if (!card) return;
 
     const myStatus = AUTH.isPapa ? (ev.status_papa || '未判定') : (ev.status_mama || '未判定');
+    const myComment = AUTH.isPapa ? (ev.comment_papa || '') : (ev.comment_mama || '');
     const isPerm = ev.event_kind === '常設';
+    const isSheetMode = STATE.uiTheme === 'sheet';
+    const isExpanded = !isSheetMode && (STATE.expandAll || STATE.expandedIds.has(ev.event_id) || !!ev.change_alert_bool);
     const calStatus = ev.cal_status_papa || '未登録';
     const isCalRegistered = calStatus === '登録済み';
     const isCalProcessing = calStatus === '登録処理中' || calStatus === '取消処理中';
@@ -1421,11 +1460,23 @@
       btn.classList.toggle('selected-no', val === '興味なし' && myStatus === '興味なし');
     });
 
-    // トトが「行く」にした場合、カレンダーセクションがまだ無ければ追加（通常は下に付くだけで上部位置は不変）
-    if (AUTH.isPapa && STATE.uiTheme !== 'sheet' && myStatus === '行く' && !card.querySelector('.cal-section')) {
+    const detailBtn = card.querySelector('.detail-toggle-btn');
+    if (detailBtn) {
+      detailBtn.classList.toggle('has-memo', !!myComment);
+      detailBtn.textContent = isSheetMode
+        ? (myComment ? '詳細・メモあり ›' : '詳細を見る ›')
+        : (isExpanded ? '詳細を閉じる ▲' : myComment ? '詳細・メモあり ▾' : '詳細・メモ・URL ▾');
+    }
+
+    // カレンダーセクションの表示／非表示を状態遷移に合わせて完全同期
+    const wantCal = shouldShowCalInline(ev);
+    const existingCal = card.querySelector('.cal-section');
+    if (wantCal && !existingCal) {
       const tmp = document.createElement('div');
       tmp.innerHTML = renderPapaCalendarSection(ev, STATE.busyEventIds.has(ev.event_id), isCalRegistered, isCalProcessing);
       if (tmp.firstElementChild) card.appendChild(tmp.firstElementChild);
+    } else if (!wantCal && existingCal) {
+      existingCal.remove();
     }
   }
 
@@ -1456,9 +1507,7 @@
     const isCalProcessing = calStatus === '登録処理中' || calStatus === '取消処理中';
 
     const isExpanded = !isSheetMode && (STATE.expandAll || STATE.expandedIds.has(id) || ev.change_alert_bool);
-    const showCalInline = AUTH.isPapa && !isSheetMode && (
-      isExpanded || STATE.activeTab === 'considering' || isCalRegistered || isCalProcessing || myStatus === '行く'
-    );
+    const showCalInline = shouldShowCalInline(ev);
 
     const cardClasses = ['event-card'];
     if (ev.rank) cardClasses.push(`rank-border-${escapeHtml(ev.rank)}`);
